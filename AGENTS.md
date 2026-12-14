@@ -42,15 +42,15 @@
 - `cargo run -p cho-cli -- health` checks home/config/credentials/audit/token readiness before trying real work
 - `cargo run -p cho-cli -- --help`, `cargo run -p cho-cli -- start`, and `cargo run -p cho-tui` are the fastest local iteration paths
 - `cargo test --workspace` runs all Rust tests; use the crate-specific contract suites when narrowing failures
-- `bun run util:check` is the required full gate before completion
+- `bun run util:check` is the required full gate before completion. It checks formatting without rewriting sources and builds both release binaries under `target/release` without installing them.
 - `bun run build` builds release binaries and installs `cho` plus `cho-tui` into `${CHO_HOME:-${TOOLS_HOME:-$HOME/.tools}/cho}/`
 
 ## 5. Architecture
 
 - [`crates/cho-cli/src/main.rs`](crates/cho-cli/src/main.rs) bootstraps `config -> audit -> auth -> FreeAgentClient`; early commands `tools`, `health`, `config`, and `start` intentionally bypass full API bootstrap
 - [`crates/cho-cli/src/audit.rs`](crates/cho-cli/src/audit.rs) is safety-critical: it records `command.start/input/output/end` plus HTTP request/response events, redacts secrets, and hard-fails bootstrap when the audit log is unavailable
-- [`crates/cho-sdk/src/client.rs`](crates/cho-sdk/src/client.rs) enforces same-origin absolute URLs, clamps pagination, follows `Link` pagination, retries rate limits/transient failures, refreshes on 401, and blocks mutating requests unless `allow_writes` is enabled
-- [`crates/cho-sdk/src/liabilities.rs`](crates/cho-sdk/src/liabilities.rs) is the non-trivial finance layer behind `tax-calendar`, `taxes reconcile`, and `summary`; it merges company, payroll, bank, and optional self-assessment data and adds derived `status_trust` fields
+- [`crates/cho-sdk/src/client.rs`](crates/cho-sdk/src/client.rs) enforces same-origin absolute URLs, clamps pagination, uses `Link` pagination, retries rate limits and transient read failures, coalesces token refreshes, refuses HTTP redirects and gates writes by HTTP method. A timed-out write may have succeeded. Check server state before retrying.
+- [`crates/cho-sdk/src/liabilities.rs`](crates/cho-sdk/src/liabilities.rs) is the non-trivial finance layer behind `tax-calendar`, `taxes reconcile`, and `summary`; it merges company, payroll, bank, and optional self-assessment data and adds derived `status_trust` fields. Reconciliation requires a unique debit matching exact pence and date window with no conflicting tax label. Bank evidence alone cannot confirm HMRC allocation.
 - [`crates/cho-cli/src/registry.rs`](crates/cho-cli/src/registry.rs) and [`crates/cho-sdk/src/api/specs.rs`](crates/cho-sdk/src/api/specs.rs) are hand-maintained, not generated; command/resource additions usually also require test updates and TUI route decisions
 - [`crates/cho-tui/src/api.rs`](crates/cho-tui/src/api.rs) talks to `cho-sdk` directly rather than shelling out to `cho`; [`crates/cho-cli/src/commands/start.rs`](crates/cho-cli/src/commands/start.rs) only launches a sibling or `PATH` `cho-tui` binary
 

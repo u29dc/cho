@@ -28,14 +28,9 @@ impl AuditLogger {
     pub fn new(run_id: String) -> Result<Self> {
         let path = home::history_log_path()?;
 
-        if !path.exists() {
-            std::fs::File::create(&path).map_err(|e| {
-                audit_unavailable_error(ChoSdkError::Config {
-                    message: format!("Failed creating history log {}: {e}", path.display()),
-                })
-            })?;
-        }
-
+        // Opening in append mode cannot truncate an existing log if two
+        // commands race during the first invocation.
+        open_log(&path)?;
         Ok(Self {
             path,
             run_id,
@@ -63,16 +58,7 @@ impl AuditLogger {
 
         line.push('\n');
 
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .map_err(|e| {
-                audit_unavailable_error(ChoSdkError::Config {
-                    message: format!("Failed opening history log {}: {e}", self.path.display()),
-                })
-            })?;
-
+        let mut file = open_log(&self.path)?;
         file.lock_exclusive().map_err(|e| {
             audit_unavailable_error(ChoSdkError::Config {
                 message: format!("Failed locking history log {}: {e}", self.path.display()),
@@ -150,13 +136,13 @@ impl HttpObserver for AuditLogger {
             "http.request",
             &[
                 ("method", event.method.clone()),
-                ("url", event.url.clone()),
+                ("url", sanitize_url(&event.url)),
                 (
                     "query",
                     event
                         .query
                         .iter()
-                        .map(|(k, v)| format!("{k}={v}"))
+                        .map(|(k, v)| sanitize_pair(k, v))
                         .collect::<Vec<_>>()
                         .join("&"),
                 ),
@@ -171,7 +157,7 @@ impl HttpObserver for AuditLogger {
             "http.response",
             &[
                 ("method", event.method.clone()),
-                ("url", event.url.clone()),
+                ("url", sanitize_url(&event.url)),
                 (
                     "status",
                     event
@@ -207,6 +193,21 @@ pub fn audit_unavailable_error(err: ChoSdkError) -> ChoSdkError {
     }
 }
 
+fn open_log(path: &std::path::Path) -> Result<std::fs::File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path).map_err(|e| {
+        audit_unavailable_error(ChoSdkError::Config {
+            message: format!("Failed opening history log {}: {e}", path.display()),
+        })
+    })
+}
+
 fn escape_field(value: &str) -> String {
     value
         .replace('\\', "\\\\")
@@ -214,74 +215,55 @@ fn escape_field(value: &str) -> String {
         .replace('|', "\\|")
 }
 
-fn sanitize_argv(argv: &[String]) -> Vec<String> {
-    let mut sanitized = Vec::with_capacity(argv.len());
-    let mut redact_next = false;
-    let mut window = std::collections::VecDeque::with_capacity(3);
-
-    for arg in argv {
-        if redact_next {
-            sanitized.push("[REDACTED]".to_string());
-            redact_next = false;
-            window.push_back("[REDACTED]".to_string());
-            if window.len() > 3 {
-                let _ = window.pop_front();
-            }
-            continue;
-        }
-
-        let is_config_set_secret_key = window.len() >= 3
-            && window[window.len() - 3] == "config"
-            && window[window.len() - 2] == "set"
-            && window[window.len() - 1] == "auth.client_secret";
-
-        if is_config_set_secret_key {
-            sanitized.push("[REDACTED]".to_string());
-            window.push_back("[REDACTED]".to_string());
-            if window.len() > 3 {
-                let _ = window.pop_front();
-            }
-            continue;
-        }
-
-        if arg == "--client-secret" || arg == "auth.client_secret" {
-            sanitized.push(arg.clone());
-            redact_next = true;
-            window.push_back(arg.clone());
-            if window.len() > 3 {
-                let _ = window.pop_front();
-            }
-            continue;
-        }
-
-        if let Some((prefix, _)) = arg.split_once("--client-secret=") {
-            let _ = prefix;
-            sanitized.push("--client-secret=[REDACTED]".to_string());
-            window.push_back("--client-secret=[REDACTED]".to_string());
-            if window.len() > 3 {
-                let _ = window.pop_front();
-            }
-            continue;
-        }
-
-        if let Some((prefix, _)) = arg.split_once("auth.client_secret=") {
-            let _ = prefix;
-            sanitized.push("auth.client_secret=[REDACTED]".to_string());
-            window.push_back("auth.client_secret=[REDACTED]".to_string());
-            if window.len() > 3 {
-                let _ = window.pop_front();
-            }
-            continue;
-        }
-
-        sanitized.push(arg.clone());
-        window.push_back(arg.clone());
-        if window.len() > 3 {
-            let _ = window.pop_front();
-        }
+fn sanitize_url(value: &str) -> String {
+    if !value.starts_with("https://") && !value.starts_with("http://") {
+        return value.to_owned();
     }
+    let Ok(mut url) = url::Url::parse(value) else {
+        return REDACTED.to_owned();
+    };
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.to_string()
+}
 
-    sanitized
+fn sanitize_pair(key: &str, value: &str) -> String {
+    let safe = if is_sensitive_key(key) {
+        REDACTED.to_owned()
+    } else {
+        sanitize_url(value)
+    };
+    format!("{key}={safe}")
+}
+
+fn sanitize_argv(argv: &[String]) -> Vec<String> {
+    let mut redact_next = false;
+    argv.iter()
+        .map(|arg| {
+            if std::mem::take(&mut redact_next) {
+                return REDACTED.to_owned();
+            }
+            if matches!(
+                arg.as_str(),
+                "--client-secret" | "auth.client_secret" | "--query"
+            ) {
+                redact_next = true;
+                return arg.clone();
+            }
+            if arg.starts_with("--query=") {
+                return format!("--query={REDACTED}");
+            }
+            if arg.starts_with("https://") || arg.starts_with("http://") {
+                return sanitize_url(arg);
+            }
+            match arg.split_once('=') {
+                Some((key, value)) => sanitize_pair(key, value),
+                None => arg.clone(),
+            }
+        })
+        .collect()
 }
 
 fn sanitize_payload_for_audit(payload: &str) -> String {
@@ -311,12 +293,23 @@ fn redact_json_value(value: &mut serde_json::Value) {
                 redact_json_value(item);
             }
         }
+        serde_json::Value::String(value)
+            if value.starts_with("http://") || value.starts_with("https://") =>
+        {
+            *value = sanitize_url(value);
+        }
         _ => {}
     }
 }
 
 fn is_sensitive_key(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
+    let key = key.to_ascii_lowercase().replace('-', "_");
+    if matches!(
+        key.as_str(),
+        "content" | "content_src" | "signature" | "apikey"
+    ) {
+        return true;
+    }
     [
         "password",
         "secret",
@@ -405,5 +398,41 @@ mod tests {
         let sanitized = sanitize_payload_for_audit(&payload);
         assert!(sanitized.contains("[TRUNCATED"));
         assert!(sanitized.len() < 9_000);
+    }
+
+    #[test]
+    fn query_values_and_encoded_attachments_are_absent_from_history() {
+        let signed = "https://host.invalid/a?signature=sensitive#frag";
+        let args = sanitize_argv(&to_vec(&[
+            "cho",
+            "--query",
+            "token=sensitive",
+            "--query=signature=sensitive",
+            signed,
+            "--client-secret=sensitive",
+        ]))
+        .join(" ");
+        assert!(!args.contains("sensitive"));
+        let value = serde_json::json!({
+            "url": signed, "pdf": {"content":"sensitive"}, "content_src":"sensitive", "file_name":"test.pdf"
+        });
+        let output = sanitize_payload_for_audit(&value.to_string());
+        assert!(output.contains("test.pdf"));
+        assert!(!output.contains("sensitive"));
+    }
+
+    #[test]
+    fn opening_history_preserves_prior_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("history.log");
+        let first = super::open_log(&path).unwrap();
+        std::fs::write(&path, b"old entry").unwrap();
+        let _second = super::open_log(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"old entry");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(first.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
     }
 }

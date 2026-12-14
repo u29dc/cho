@@ -12,20 +12,21 @@
 		"cho:dev": "cargo run -p cho-cli --",
 		"build": "cargo build --workspace --release && OUT_DIR=\"${CHO_HOME:-${TOOLS_HOME:-$HOME/.tools}/cho}\" && mkdir -p \"$OUT_DIR\" && TMP_CHO=\"$OUT_DIR/.cho.$$.tmp\" && TMP_CHO_TUI=\"$OUT_DIR/.cho-tui.$$.tmp\" && rm -f \"$TMP_CHO\" \"$TMP_CHO_TUI\" && cp target/release/cho \"$TMP_CHO\" && cp target/release/cho-tui \"$TMP_CHO_TUI\" && chmod 755 \"$TMP_CHO\" \"$TMP_CHO_TUI\" && mv -f \"$TMP_CHO\" \"$OUT_DIR/cho\" && mv -f \"$TMP_CHO_TUI\" \"$OUT_DIR/cho-tui\"",
 		"util:format": "cargo fmt --all",
+		"util:format:check": "cargo fmt --all -- --check",
 		"util:lint": "cargo clippy --workspace --all-targets --all-features -- -D warnings",
 		"util:types": "cargo check --workspace",
 		"util:test": "cargo test --workspace",
 		"util:build": "cargo build --workspace",
 		"util:audit": "cargo audit",
-		"util:check": "bun run util:format && bun run util:lint && bun run util:types && bun run util:test && bun run util:audit && bun run build"
+		"util:check": "bun run util:format:check && bun run util:lint && bun run util:types && bun run util:test && bun run util:audit && cargo build --workspace --release --locked"
 	},
 	"devDependencies": {
-		"@biomejs/biome": "^2.5.2",
-		"@commitlint/cli": "^21.2.0",
-		"@commitlint/config-conventional": "^21.2.0",
-		"@typescript/native-preview": "^7.0.0-dev.20260704.1",
-		"bun-types": "^1.3.14",
+		"@biomejs/biome": "^2.6.10",
+		"@commitlint/cli": "^21.3.0",
+		"@commitlint/config-conventional": "^21.3.0",
+		"@typescript/native-preview": "^7.0.0-dev.20260707.2",
+		"bun-types": "^1.4.5",
 		"husky": "^9.1.7",
-		"lint-staged": "^17.0.8"
+		"lint-staged": "^17.7.0"
 	}
 }

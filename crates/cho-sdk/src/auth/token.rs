@@ -64,6 +64,17 @@ impl TokenPair {
         }
     }
 
+    /// A refresh need not rotate the refresh token. Preserve its original
+    /// lifetime if the issuer returns only a replacement access token.
+    pub(super) fn refreshed(&self, response: &TokenResponse) -> Self {
+        let mut next = Self::from_response(response);
+        if next.refresh_token.is_none() {
+            next.refresh_token.clone_from(&self.refresh_token);
+            next.refresh_expires_at = next.refresh_expires_at.or(self.refresh_expires_at);
+        }
+        next
+    }
+
     /// Creates from stored tokens.
     pub fn from_stored(stored: &StoredTokens) -> Self {
         Self {
@@ -124,10 +135,11 @@ impl TokenPair {
 
     /// Returns true if refresh token is still likely valid.
     pub fn can_refresh(&self) -> bool {
-        match self.refresh_expires_at {
-            Some(expiry) => Utc::now() < expiry,
-            None => self.refresh_token.is_some(),
-        }
+        self.refresh_token()
+            .is_some_and(|value| !value.trim().is_empty())
+            && self
+                .refresh_expires_at
+                .is_none_or(|expiry| Utc::now() < expiry)
     }
 }
 

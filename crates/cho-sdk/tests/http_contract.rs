@@ -333,3 +333,157 @@ async fn resource_get_rejects_absolute_id_with_untrusted_origin() {
         other => panic!("expected config error, got {other}"),
     }
 }
+
+#[tokio::test]
+async fn exact_last_page_at_limit_does_not_advertise_another_page() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v2/contacts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"contacts":[{},{}]})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = build_client(&server, "seed", "refresh", 0, false).await;
+    let page = client
+        .list_paginated(
+            "contacts",
+            "contacts",
+            &[],
+            Pagination {
+                per_page: 2,
+                limit: 2,
+                all: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 2);
+    assert!(!page.has_more);
+}
+
+#[tokio::test]
+async fn false_legacy_flag_cannot_override_writes_disabled() {
+    let server = MockServer::start().await;
+    let client = build_client(&server, "seed", "refresh", 0, false).await;
+    for error in [
+        client.post_json("contacts", &json!({}), false).await,
+        client.put_json("contacts/1", &json!({}), false).await,
+        client.delete_json("contacts/1", false).await,
+    ] {
+        assert!(matches!(error, Err(ChoSdkError::WriteNotAllowed { .. })));
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn enabled_write_is_sent_once_without_following_redirects() {
+    let server = MockServer::start().await;
+    let client = build_client(&server, "seed", "refresh", 2, true).await;
+    Mock::given(method("POST"))
+        .and(path("/v2/contacts"))
+        .respond_with(ResponseTemplate::new(307).insert_header("Location", "/elsewhere"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let error = client
+        .post_json("contacts", &json!({}), true)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ChoSdkError::ApiError { status: 307, .. }));
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn concurrent_unauthorized_reads_share_one_refresh_and_retain_omitted_refresh_token() {
+    let server = MockServer::start().await;
+    let client = build_client(&server, "old", "refresh", 0, false).await;
+    Mock::given(method("GET"))
+        .and(header("authorization", "Bearer old"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"access_token":"new","expires_in":3600})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(header("authorization", "Bearer new"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok":true})))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let (json, bytes) = tokio::join!(
+        client.get_json("company", &[]),
+        client.get_bytes("example", &[])
+    );
+    assert_eq!(json.unwrap()["ok"], true);
+    assert!(!bytes.unwrap().is_empty());
+    assert_eq!(client.auth().status().await.can_refresh, Some(true));
+}
+
+#[tokio::test]
+async fn filing_only_calendar_does_not_fetch_bank_history() {
+    let server = MockServer::start().await;
+    let client = build_client(&server, "seed", "refresh", 0, false).await;
+    Mock::given(path("/v2/company/tax_timeline"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"tax_timeline":[{"description":"Filing deadline","due_on":"2026-01-01"}]}),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/v2/payroll/2026"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"payroll":[]})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    client
+        .liabilities()
+        .reconcile_hmrc(&cho_sdk::liabilities::ReconcileOptions {
+            payroll_year: Some(2026),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_timed_out_write_is_not_replayed() {
+    let server = MockServer::start().await;
+    let mut config = SdkConfig::default()
+        .with_base_url(format!("{}/v2/", server.uri()))
+        .with_allow_writes(true)
+        .with_max_retries(2);
+    config.timeout = std::time::Duration::from_millis(250);
+    let auth = AuthManager::new(
+        "test".into(),
+        SecretString::new("test".into()),
+        config.clone(),
+    )
+    .unwrap()
+    .with_token_persistence(false);
+    auth.set_tokens_in_memory(seeded_tokens("seed", "refresh"))
+        .await;
+    let client = FreeAgentClient::builder()
+        .config(config)
+        .auth_manager(auth)
+        .build()
+        .unwrap();
+    Mock::given(method("POST"))
+        .and(path("/v2/contacts"))
+        .respond_with(ResponseTemplate::new(201).set_delay(std::time::Duration::from_secs(1)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let error = client
+        .post_json("contacts", &json!({}), true)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ChoSdkError::Network(err) if err.is_timeout()));
+}

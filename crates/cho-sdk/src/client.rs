@@ -173,7 +173,7 @@ impl FreeAgentClient {
         policy: RequestPolicy,
     ) -> Result<Value> {
         let response = self
-            .request(reqwest::Method::GET, path, query, None, false, policy)
+            .request(reqwest::Method::GET, path, query, None, policy)
             .await?;
         Ok(response.body)
     }
@@ -192,50 +192,47 @@ impl FreeAgentClient {
         policy: RequestPolicy,
     ) -> Result<Vec<u8>> {
         let response = self
-            .request_bytes(reqwest::Method::GET, path, query, None, false, policy)
+            .send_request(reqwest::Method::GET, path, query, None, policy, "*/*")
             .await?;
-        Ok(response.body)
+        Ok(response.bytes().await?.to_vec())
     }
 
-    /// Sends POST JSON.
-    pub async fn post_json(&self, path: &str, body: &Value, mutating: bool) -> Result<Value> {
+    /// Sends POST JSON. The legacy boolean cannot disable the SDK write gate.
+    pub async fn post_json(&self, path: &str, body: &Value, _mutating: bool) -> Result<Value> {
         let response = self
             .request(
                 reqwest::Method::POST,
                 path,
                 &[],
                 Some(body),
-                mutating,
                 RequestPolicy::default(),
             )
             .await?;
         Ok(response.body)
     }
 
-    /// Sends PUT JSON.
-    pub async fn put_json(&self, path: &str, body: &Value, mutating: bool) -> Result<Value> {
+    /// Sends PUT JSON. The legacy boolean cannot disable the SDK write gate.
+    pub async fn put_json(&self, path: &str, body: &Value, _mutating: bool) -> Result<Value> {
         let response = self
             .request(
                 reqwest::Method::PUT,
                 path,
                 &[],
                 Some(body),
-                mutating,
                 RequestPolicy::default(),
             )
             .await?;
         Ok(response.body)
     }
 
-    /// Sends DELETE.
-    pub async fn delete_json(&self, path: &str, mutating: bool) -> Result<Value> {
+    /// Sends DELETE. The legacy boolean cannot disable the SDK write gate.
+    pub async fn delete_json(&self, path: &str, _mutating: bool) -> Result<Value> {
         let response = self
             .request(
                 reqwest::Method::DELETE,
                 path,
                 &[],
                 None,
-                mutating,
                 RequestPolicy::default(),
             )
             .await?;
@@ -275,13 +272,15 @@ impl FreeAgentClient {
         let mut total: Option<usize> = None;
         let mut has_more;
 
+        let mut page_query = query.to_vec();
+        let page_index = page_query.len();
+        page_query.push(("page".into(), String::new()));
+        page_query.push(("per_page".into(), per_page.to_string()));
         loop {
-            let mut page_query = query.to_vec();
-            page_query.push(("page".to_string(), page.to_string()));
-            page_query.push(("per_page".to_string(), per_page.to_string()));
+            page_query[page_index].1 = page.to_string();
 
             let response = self
-                .request(reqwest::Method::GET, path, &page_query, None, false, policy)
+                .request(reqwest::Method::GET, path, &page_query, None, policy)
                 .await?;
 
             if total.is_none() {
@@ -292,23 +291,21 @@ impl FreeAgentClient {
                     .and_then(|raw| raw.parse::<usize>().ok());
             }
 
-            let page_items = extract_collection(&response.body, collection_key)?;
-            let count_before = items.len();
-            items.extend(page_items);
-
-            if !pagination.all && pagination.limit > 0 && items.len() >= pagination.limit {
-                items.truncate(pagination.limit);
-                has_more = true;
-                break;
-            }
-
-            let added = items.len() - count_before;
+            let page_items = extract_collection(response.body, collection_key)?;
             has_more = response_has_next_link(&response.headers);
-
-            if added == 0 || !has_more {
+            if page_items.is_empty() {
                 break;
             }
-
+            items.extend(page_items);
+            if !pagination.all && pagination.limit > 0 && items.len() >= pagination.limit {
+                has_more |=
+                    items.len() > pagination.limit || total.is_some_and(|n| n > items.len());
+                items.truncate(pagination.limit);
+                break;
+            }
+            if !has_more {
+                break;
+            }
             page += 1;
         }
 
@@ -327,9 +324,33 @@ impl FreeAgentClient {
         path: &str,
         query: &[(String, String)],
         body: Option<&Value>,
-        mutating: bool,
         policy: RequestPolicy,
     ) -> Result<RawResponse> {
+        let mut response = self
+            .send_request(method, path, query, body, policy, "application/json")
+            .await?;
+        let headers = std::mem::take(response.headers_mut());
+        let bytes = response.bytes().await?;
+        let body = if bytes.iter().all(u8::is_ascii_whitespace) {
+            Value::Object(serde_json::Map::new())
+        } else {
+            serde_json::from_slice(&bytes).map_err(|e| ChoSdkError::Parse {
+                message: format!("Failed to parse API response JSON: {e}"),
+            })?
+        };
+        Ok(RawResponse { body, headers })
+    }
+
+    async fn send_request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        query: &[(String, String)],
+        body: Option<&Value>,
+        policy: RequestPolicy,
+        accept: &'static str,
+    ) -> Result<reqwest::Response> {
+        let mutating = !method.is_safe();
         if mutating && !self.config.allow_writes {
             return Err(ChoSdkError::WriteNotAllowed {
                 message:
@@ -363,12 +384,14 @@ impl FreeAgentClient {
             let mut request = self
                 .http_client
                 .request(method.clone(), &url)
-                .header(reqwest::header::ACCEPT, "application/json")
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .header(reqwest::header::ACCEPT, accept)
                 .header(reqwest::header::USER_AGENT, &self.config.user_agent)
-                .bearer_auth(access_token)
+                .bearer_auth(&access_token)
                 .query(query);
 
+            if accept == "application/json" {
+                request = request.header(reqwest::header::CONTENT_TYPE, "application/json");
+            }
             if let Some(timeout) = policy.timeout_override {
                 request = request.timeout(timeout);
             }
@@ -383,6 +406,7 @@ impl FreeAgentClient {
             let response = match result {
                 Ok(resp) => resp,
                 Err(err) => {
+                    let err = err.without_url();
                     if let Some(observer) = &self.observer {
                         observer.on_response(&HttpResponseEvent {
                             method: method.as_str().to_string(),
@@ -394,7 +418,9 @@ impl FreeAgentClient {
                         })?;
                     }
 
-                    if attempt < max_retries && (err.is_connect() || err.is_timeout()) {
+                    // A timed-out write may already have taken effect on the server.
+                    if !mutating && attempt < max_retries && (err.is_connect() || err.is_timeout())
+                    {
                         let delay = backoff_delay(attempt);
                         warn!(
                             attempt = attempt + 1,
@@ -412,7 +438,6 @@ impl FreeAgentClient {
             };
 
             let status = response.status();
-            let headers = response.headers().clone();
             let retry_after = response
                 .headers()
                 .get("Retry-After")
@@ -433,7 +458,7 @@ impl FreeAgentClient {
             if status == reqwest::StatusCode::UNAUTHORIZED {
                 if !did_refresh {
                     did_refresh = true;
-                    self.auth.refresh().await?;
+                    self.auth.refresh_if_current(&access_token).await?;
                     continue;
                 }
                 return Err(ChoSdkError::TokenExpired {
@@ -451,8 +476,6 @@ impl FreeAgentClient {
                 return Err(ChoSdkError::RateLimited { retry_after: wait });
             }
 
-            let text = response.text().await.map_err(ChoSdkError::Network)?;
-
             if status == reqwest::StatusCode::NOT_FOUND {
                 return Err(ChoSdkError::NotFound {
                     resource: path.to_string(),
@@ -461,172 +484,11 @@ impl FreeAgentClient {
             }
 
             if !status.is_success() {
-                return Err(ChoSdkError::api(status, text));
+                return Err(ChoSdkError::api(status, response.text().await?));
             }
-
-            let body = if text.trim().is_empty() {
-                Value::Object(serde_json::Map::new())
-            } else {
-                serde_json::from_str::<Value>(&text).map_err(|e| ChoSdkError::Parse {
-                    message: format!("Failed to parse API response JSON: {e}"),
-                })?
-            };
 
             debug!(status = status.as_u16(), "api request successful");
-
-            return Ok(RawResponse { body, headers });
-        }
-    }
-
-    async fn request_bytes(
-        &self,
-        method: reqwest::Method,
-        path: &str,
-        query: &[(String, String)],
-        body: Option<&Value>,
-        mutating: bool,
-        policy: RequestPolicy,
-    ) -> Result<RawBytesResponse> {
-        if mutating && !self.config.allow_writes {
-            return Err(ChoSdkError::WriteNotAllowed {
-                message:
-                    "Set [safety] allow_writes = true in config.toml to enable mutating commands"
-                        .to_string(),
-            });
-        }
-
-        let max_retries = policy
-            .max_retries_override
-            .unwrap_or(self.config.max_retries);
-        let url = build_url(&self.config.base_url, path)?;
-        let mut did_refresh = false;
-
-        let mut attempt: u32 = 0;
-
-        loop {
-            let started = Instant::now();
-            let access_token = self.auth.get_access_token().await?;
-
-            if let Some(observer) = &self.observer {
-                observer.on_request(&HttpRequestEvent {
-                    method: method.as_str().to_string(),
-                    url: url.clone(),
-                    query: query.to_vec(),
-                    has_body: body.is_some(),
-                    mutating,
-                })?;
-            }
-
-            let mut request = self
-                .http_client
-                .request(method.clone(), &url)
-                .header(reqwest::header::ACCEPT, "*/*")
-                .header(reqwest::header::USER_AGENT, &self.config.user_agent)
-                .bearer_auth(access_token)
-                .query(query);
-
-            if let Some(timeout) = policy.timeout_override {
-                request = request.timeout(timeout);
-            }
-
-            if let Some(payload) = body {
-                request = request
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .json(payload);
-            }
-
-            let result = request.send().await;
-            let elapsed_ms = started.elapsed().as_millis() as u64;
-
-            let response = match result {
-                Ok(resp) => resp,
-                Err(err) => {
-                    if let Some(observer) = &self.observer {
-                        observer.on_response(&HttpResponseEvent {
-                            method: method.as_str().to_string(),
-                            url: url.clone(),
-                            status: None,
-                            elapsed_ms,
-                            retry_after: None,
-                            error: Some(err.to_string()),
-                        })?;
-                    }
-
-                    if attempt < max_retries && (err.is_connect() || err.is_timeout()) {
-                        let delay = backoff_delay(attempt);
-                        warn!(
-                            attempt = attempt + 1,
-                            max_attempts = max_retries + 1,
-                            delay_ms = delay.as_millis() as u64,
-                            "network error, retrying"
-                        );
-                        attempt += 1;
-                        tokio::time::sleep(delay).await;
-                        continue;
-                    }
-
-                    return Err(ChoSdkError::Network(err));
-                }
-            };
-
-            let status = response.status();
-            let headers = response.headers().clone();
-            let retry_after = headers
-                .get("Retry-After")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok());
-
-            if let Some(observer) = &self.observer {
-                observer.on_response(&HttpResponseEvent {
-                    method: method.as_str().to_string(),
-                    url: url.clone(),
-                    status: Some(status.as_u16()),
-                    elapsed_ms,
-                    retry_after,
-                    error: None,
-                })?;
-            }
-
-            if status == reqwest::StatusCode::UNAUTHORIZED {
-                if !did_refresh {
-                    did_refresh = true;
-                    self.auth.refresh().await?;
-                    continue;
-                }
-                return Err(ChoSdkError::TokenExpired {
-                    message: "Access token invalid and refresh failed".to_string(),
-                });
-            }
-
-            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                let wait = retry_after.unwrap_or(60);
-                if attempt < max_retries {
-                    attempt += 1;
-                    tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
-                    continue;
-                }
-                return Err(ChoSdkError::RateLimited { retry_after: wait });
-            }
-
-            if status == reqwest::StatusCode::NOT_FOUND {
-                return Err(ChoSdkError::NotFound {
-                    resource: path.to_string(),
-                    id: path.rsplit('/').next().unwrap_or_default().to_string(),
-                });
-            }
-
-            if !status.is_success() {
-                let text = response.text().await.map_err(ChoSdkError::Network)?;
-                return Err(ChoSdkError::api(status, text));
-            }
-
-            let body = response
-                .bytes()
-                .await
-                .map_err(ChoSdkError::Network)?
-                .to_vec();
-            debug!(status = status.as_u16(), "api bytes request successful");
-            return Ok(RawBytesResponse { body });
+            return Ok(response);
         }
     }
 }
@@ -643,10 +505,6 @@ impl std::fmt::Debug for FreeAgentClient {
 struct RawResponse {
     body: Value,
     headers: reqwest::header::HeaderMap,
-}
-
-struct RawBytesResponse {
-    body: Vec<u8>,
 }
 
 /// Builder for [`FreeAgentClient`].
@@ -692,6 +550,9 @@ impl FreeAgentClientBuilder {
         })?;
 
         let http_client = reqwest::Client::builder()
+            // Explicitly validate each API destination. Never forward a request
+            // body, token or session to a redirect target.
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(config.timeout)
             .build()
             .map_err(ChoSdkError::Network)?;
@@ -705,30 +566,32 @@ impl FreeAgentClientBuilder {
     }
 }
 
-fn extract_collection(body: &Value, collection_key: &str) -> Result<Vec<Value>> {
-    let array = body
-        .get(collection_key)
-        .and_then(|value| value.as_array())
-        .ok_or_else(|| ChoSdkError::Parse {
+fn extract_collection(mut body: Value, collection_key: &str) -> Result<Vec<Value>> {
+    match body.get_mut(collection_key).map(Value::take) {
+        Some(Value::Array(items)) => Ok(items),
+        _ => Err(ChoSdkError::Parse {
             message: format!("List response missing collection key '{collection_key}'"),
-        })?;
-
-    Ok(array.clone())
+        }),
+    }
 }
 
 fn response_has_next_link(headers: &reqwest::header::HeaderMap) -> bool {
-    let Some(link) = headers.get("Link") else {
-        return false;
-    };
-
-    let Ok(link_raw) = link.to_str() else {
-        return false;
-    };
-
-    link_raw
-        .split(',')
-        .map(|segment| segment.trim())
-        .any(|segment| segment.ends_with("rel=\"next\"") || segment.ends_with("rel=next"))
+    headers
+        .get_all(reqwest::header::LINK)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|raw| raw.split(','))
+        .filter_map(|link| link.split_once('>').map(|(_, params)| params))
+        .flat_map(|params| params.split(';'))
+        .filter_map(|param| param.split_once('='))
+        .any(|(key, value)| {
+            key.trim().eq_ignore_ascii_case("rel")
+                && value
+                    .trim()
+                    .trim_matches('"')
+                    .split_ascii_whitespace()
+                    .any(|rel| rel.eq_ignore_ascii_case("next"))
+        })
 }
 
 fn build_url(base_url: &str, path: &str) -> Result<String> {
@@ -827,7 +690,7 @@ mod tests {
             ]
         });
 
-        let items = extract_collection(&body, "contacts").expect("array should be extracted");
+        let items = extract_collection(body, "contacts").expect("array should be extracted");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["url"], "https://api.freeagent.com/v2/contacts/1");
     }
@@ -835,7 +698,7 @@ mod tests {
     #[test]
     fn extract_collection_errors_when_key_missing() {
         let body = serde_json::json!({ "contact": {} });
-        let err = extract_collection(&body, "contacts").expect_err("missing key must fail");
+        let err = extract_collection(body, "contacts").expect_err("missing key must fail");
         assert!(
             err.to_string()
                 .contains("missing collection key 'contacts'")
@@ -852,6 +715,17 @@ mod tests {
             ),
         );
 
+        assert!(response_has_next_link(&headers));
+    }
+
+    #[test]
+    fn link_relations_can_have_multiple_fields_and_trailing_parameters() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.append("link", "<p1>; rel=prev".parse().unwrap());
+        headers.append(
+            "link",
+            r#"<p3>; REL="next last"; type="application/json""#.parse().unwrap(),
+        );
         assert!(response_has_next_link(&headers));
     }
 

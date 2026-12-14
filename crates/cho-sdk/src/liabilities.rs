@@ -1,5 +1,7 @@
 //! Finance-oriented liabilities, status-trust, and reconciliation helpers.
 
+use std::collections::HashMap;
+
 use chrono::{Datelike, NaiveDate, Utc};
 use serde_json::{Map, Value};
 
@@ -10,18 +12,6 @@ use crate::models::{
     DocumentaryEvidence, Pagination, ReconciliationItem, ReconciliationReport,
     ReconciliationSummary, TaxCalendar, TaxCalendarEntry, TaxStatusTrust,
 };
-
-const HMRC_PAYMENT_TOKENS: &[&str] = &[
-    "hmrc",
-    "cumbernauld",
-    "shipley",
-    "corporation tax",
-    "vat",
-    "self assessment",
-    "self-assessment",
-    "paye",
-    "national insurance",
-];
 
 /// Calendar assembly options.
 #[derive(Debug, Clone, Default)]
@@ -150,7 +140,7 @@ fn self_assessment_payment_entries(raw: &Value) -> Vec<TaxCalendarEntry> {
 struct PaymentCandidate {
     evidence: DocumentaryEvidence,
     normalized_text: String,
-    amount: Option<f64>,
+    amount: Option<i64>,
     dated_on: Option<NaiveDate>,
 }
 
@@ -176,17 +166,25 @@ impl<'a> LiabilitiesService<'a> {
 
     /// Builds a merged tax calendar across company, payroll, and optional self-assessment inputs.
     pub async fn tax_calendar(&self, options: &TaxCalendarOptions) -> Result<TaxCalendar> {
-        let mut items = self.company_calendar_items().await?;
-        items.extend(self.payroll_items(options.payroll_year).await?);
-
-        if let Some(user) = options
-            .user
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-        {
-            items.extend(self.self_assessment_items(user).await?);
-        }
-
+        let personal = async {
+            match options
+                .user
+                .as_deref()
+                .filter(|user| !user.trim().is_empty())
+            {
+                Some(user) => self.self_assessment_items(user).await,
+                None => Ok(Vec::new()),
+            }
+        };
+        // Independent reads overlap, while merge order and errors stay deterministic.
+        let (company, payroll, personal) = tokio::join!(
+            self.company_calendar_items(),
+            self.payroll_items(options.payroll_year),
+            personal
+        );
+        let mut items = company?;
+        items.extend(payroll?);
+        items.extend(personal?);
         items.sort_by(calendar_entry_sort_key);
         Ok(TaxCalendar { items })
     }
@@ -199,42 +197,16 @@ impl<'a> LiabilitiesService<'a> {
                 payroll_year: options.payroll_year,
             })
             .await?;
-        let payments = self.hmrc_payment_candidates().await?;
-
-        let mut matched = 0;
-        let mut unmatched = 0;
-        let mut ambiguous = 0;
-        let mut likely_stale = 0;
-        let mut cannot_reconcile_with_current_data_source = 0;
-        let mut not_a_payment_obligation = 0;
-        let mut items = Vec::with_capacity(calendar.items.len());
-
-        for entry in calendar.items {
-            let item = reconcile_entry(entry, &payments, options.match_window_days);
-            match item.reconciliation_status.as_str() {
-                "matched" => matched += 1,
-                "ambiguous" => ambiguous += 1,
-                "likely_stale" => likely_stale += 1,
-                "cannot_reconcile_with_current_data_source" => {
-                    cannot_reconcile_with_current_data_source += 1
-                }
-                "not_a_payment_obligation" => not_a_payment_obligation += 1,
-                _ => unmatched += 1,
-            }
-            items.push(item);
-        }
-
-        Ok(ReconciliationReport {
-            items,
-            summary: ReconciliationSummary {
-                matched,
-                unmatched,
-                ambiguous,
-                likely_stale,
-                cannot_reconcile_with_current_data_source,
-                not_a_payment_obligation,
-            },
-        })
+        let payments = if calendar.items.iter().any(|item| item.can_bank_reconcile) {
+            self.hmrc_payment_candidates().await?
+        } else {
+            Vec::new()
+        };
+        Ok(reconcile_calendar(
+            calendar,
+            &payments,
+            options.match_window_days,
+        ))
     }
 
     async fn company_calendar_items(&self) -> Result<Vec<TaxCalendarEntry>> {
@@ -337,9 +309,7 @@ impl<'a> LiabilitiesService<'a> {
                 .await?;
 
             for item in result.items {
-                if let Some(candidate) = payment_candidate_from_value(&item)
-                    && looks_like_hmrc_payment(&candidate.normalized_text)
-                {
+                if let Some(candidate) = payment_candidate_from_value(&item) {
                     out.push(candidate);
                 }
             }
@@ -441,10 +411,71 @@ fn should_annotate_tax_object(map: &Map<String, Value>) -> bool {
     .any(|key| map.contains_key(*key))
 }
 
-fn reconcile_entry(
-    mut entry: TaxCalendarEntry,
+fn reconcile_calendar(
+    calendar: TaxCalendar,
     payments: &[PaymentCandidate],
     match_window_days: i64,
+) -> ReconciliationReport {
+    // A single transfer must never clear two different liabilities. Count
+    // every eligible pairing before selecting evidence for any item.
+    let mut claims = HashMap::new();
+    let candidates = calendar
+        .items
+        .iter()
+        .map(|entry| {
+            let hits = eligible_payments(entry, payments, match_window_days);
+            for payment in &hits {
+                if let Some(id) = payment.evidence.url.as_deref() {
+                    *claims.entry(id).or_insert(0usize) += 1;
+                }
+            }
+            hits
+        })
+        .collect::<Vec<_>>();
+
+    let mut matched = 0;
+    let mut unmatched = 0;
+    let mut ambiguous = 0;
+    let mut likely_stale = 0;
+    let mut cannot_reconcile_with_current_data_source = 0;
+    let mut not_a_payment_obligation = 0;
+    let mut items = Vec::with_capacity(calendar.items.len());
+
+    for (entry, hits) in calendar.items.into_iter().zip(candidates) {
+        let mut item = reconcile_entry(entry, hits, &claims);
+        if let Some(map) = item.obligation.raw.as_object_mut() {
+            insert_tax_status_trust(map, &item.obligation.status_trust);
+        }
+        match item.reconciliation_status.as_str() {
+            "matched" => matched += 1,
+            "ambiguous" => ambiguous += 1,
+            "likely_stale" => likely_stale += 1,
+            "cannot_reconcile_with_current_data_source" => {
+                cannot_reconcile_with_current_data_source += 1
+            }
+            "not_a_payment_obligation" => not_a_payment_obligation += 1,
+            _ => unmatched += 1,
+        }
+        items.push(item);
+    }
+
+    ReconciliationReport {
+        items,
+        summary: ReconciliationSummary {
+            matched,
+            unmatched,
+            ambiguous,
+            likely_stale,
+            cannot_reconcile_with_current_data_source,
+            not_a_payment_obligation,
+        },
+    }
+}
+
+fn reconcile_entry(
+    mut entry: TaxCalendarEntry,
+    candidates: Vec<&PaymentCandidate>,
+    claims: &HashMap<&str, usize>,
 ) -> ReconciliationItem {
     if entry.event_type != "payment_event" || !entry.is_cash_obligation {
         entry.status_trust.warning =
@@ -469,47 +500,40 @@ fn reconcile_entry(
         };
     }
 
-    let target_amount = entry.amount.as_deref().and_then(parse_amount_like);
-    let target_date = entry
-        .event_date
-        .as_deref()
-        .and_then(parse_date_like)
-        .or_else(|| entry.period_ends_on.as_deref().and_then(parse_date_like));
-
-    let mut exact = Vec::new();
     let mut related = Vec::new();
-
-    for payment in payments {
-        let score = match_score(
-            &entry,
-            payment,
-            target_amount,
-            target_date,
-            match_window_days,
+    let reconciliation_status = if candidates.is_empty() {
+        entry.status_trust.warning = Some(
+            "No unique outgoing HMRC payment matched the amount, tax type and date window. Check HMRC before paying.".into()
         );
-        if score >= 3 {
-            exact.push((score, payment.evidence.clone()));
-        } else if score > 0 {
-            related.push(payment.evidence.clone());
-        }
-    }
-
-    exact.sort_by(|left, right| {
-        right
-            .0
-            .cmp(&left.0)
-            .then_with(|| left.1.dated_on.cmp(&right.1.dated_on))
-    });
-
-    let reconciliation_status = if exact.len() > 1 {
+        "unmatched"
+    } else if candidates.len() > 1
+        || candidates[0]
+            .evidence
+            .url
+            .as_deref()
+            .and_then(|id| claims.get(id))
+            != Some(&1)
+    {
+        related.extend(
+            candidates
+                .into_iter()
+                .map(|payment| payment.evidence.clone()),
+        );
+        entry.status_trust.warning = Some(
+            "Bank evidence is not unique. Check the HMRC allocation before treating this as paid."
+                .into(),
+        );
         "ambiguous"
-    } else if let Some((score, evidence)) = exact.first() {
+    } else {
+        let payment = candidates[0];
+        let evidence = &payment.evidence;
         let stale = status_looks_unpaid(&entry.status_trust.system_status);
         entry.status_trust.status_source = "freeagent+bank_reconciliation".to_string();
         entry.status_trust.bank_reconciled = true;
         entry.status_trust.not_bank_reconciled = false;
         entry.status_trust.documentary_evidence = vec![evidence.clone()];
-        entry.status_trust.confidence = if *score >= 5 {
+        entry.status_trust.confidence = if kind_matches_text(&entry.kind, &payment.normalized_text)
+        {
             "high".to_string()
         } else {
             "medium".to_string()
@@ -524,11 +548,6 @@ fn reconcile_entry(
         };
 
         if stale { "likely_stale" } else { "matched" }
-    } else {
-        entry.status_trust.warning = Some(
-            "FreeAgent-reported status only; no matching HMRC-like bank payment found".to_string(),
-        );
-        "unmatched"
     };
 
     ReconciliationItem {
@@ -538,53 +557,46 @@ fn reconcile_entry(
     }
 }
 
-fn match_score(
+fn eligible_payments<'a>(
     entry: &TaxCalendarEntry,
-    payment: &PaymentCandidate,
-    target_amount: Option<f64>,
-    target_date: Option<NaiveDate>,
-    match_window_days: i64,
-) -> i32 {
-    let mut score = 0;
-
-    if payment.normalized_text.contains("hmrc") {
-        score += 1;
-    }
-
-    if kind_matches_text(&entry.kind, &payment.normalized_text) {
-        score += 1;
-    }
-
-    if let (Some(expected), Some(actual)) = (target_amount, payment.amount)
-        && (expected - actual).abs() < 0.01
+    payments: &'a [PaymentCandidate],
+    window: i64,
+) -> Vec<&'a PaymentCandidate> {
+    if !entry.can_bank_reconcile || !entry.is_cash_obligation || entry.event_type != "payment_event"
     {
-        score += 2;
+        return Vec::new();
     }
-
-    if let (Some(expected), Some(actual)) = (target_date, payment.dated_on) {
-        let delta = (expected - actual).num_days().abs();
-        if delta <= match_window_days {
-            score += 2;
-        } else if delta <= match_window_days * 2 {
-            score += 1;
-        }
-    }
-
-    score
+    let Some(amount) = entry.amount.as_deref().and_then(pence).filter(|n| *n > 0) else {
+        return Vec::new();
+    };
+    let Some(date) = entry.event_date.as_deref().and_then(parse_date_like) else {
+        return Vec::new();
+    };
+    payments
+        .iter()
+        .filter(|payment| {
+            payment.amount == Some(-amount)
+                && payment
+                    .dated_on
+                    .is_some_and(|day| (day - date).num_days().abs() <= window)
+                && !["corporation-tax", "vat", "self-assessment", "payroll"]
+                    .iter()
+                    .any(|kind| {
+                        *kind != entry.kind && kind_matches_text(kind, &payment.normalized_text)
+                    })
+        })
+        .collect()
 }
 
-fn kind_matches_text(kind: &str, normalized_text: &str) -> bool {
+fn kind_matches_text(kind: &str, text: &str) -> bool {
     match kind {
-        "corporation-tax" => normalized_text.contains("corporation tax"),
-        "vat" => normalized_text.contains("vat"),
-        "self-assessment" => {
-            normalized_text.contains("self assessment")
-                || normalized_text.contains("self-assessment")
-        }
+        "corporation-tax" => text.contains(" corporation tax ") || text.contains(" ct "),
+        "vat" => text.contains(" vat "),
+        "self-assessment" => text.contains(" self assessment ") || text.contains(" sa "),
         "payroll" => {
-            normalized_text.contains("paye")
-                || normalized_text.contains("national insurance")
-                || normalized_text.contains("ni")
+            text.contains(" paye ")
+                || text.contains(" national insurance ")
+                || text.contains(" ni ")
         }
         _ => false,
     }
@@ -592,39 +604,36 @@ fn kind_matches_text(kind: &str, normalized_text: &str) -> bool {
 
 fn payment_candidate_from_value(value: &Value) -> Option<PaymentCandidate> {
     let description = payment_description(value);
-    if description.trim().is_empty() {
-        return None;
+    let mut normalized_text = String::from(" ");
+    for word in description
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+    {
+        normalized_text.push_str(&word.to_ascii_lowercase());
+        normalized_text.push(' ');
     }
-
-    Some(PaymentCandidate {
-        evidence: DocumentaryEvidence {
-            source: "bank-transaction".to_string(),
-            url: infer_item_identifier(value),
-            dated_on: extract_first_string(
-                value,
-                &["dated_on", "payment_date", "due_on", "created_at"],
-            )
-            .map(normalize_date_like),
-            amount: extract_amount_string(value),
-            description: Some(description.clone()),
-        },
-        normalized_text: description.to_ascii_lowercase(),
-        amount: extract_amount_string(value)
-            .as_deref()
-            .and_then(parse_amount_like),
-        dated_on: extract_first_string(
-            value,
-            &["dated_on", "payment_date", "due_on", "created_at"],
-        )
-        .as_deref()
-        .and_then(parse_date_like),
-    })
-}
-
-fn looks_like_hmrc_payment(normalized_text: &str) -> bool {
-    HMRC_PAYMENT_TOKENS
+    // VAT alone can be part of an ordinary merchant charge.
+    if ![" hmrc ", " cumbernauld ", " shipley "]
         .iter()
         .any(|token| normalized_text.contains(token))
+    {
+        return None;
+    }
+    let amount = extract_first_string(value, &["amount", "value", "payment_value"]);
+    let dated_on =
+        extract_first_string(value, &["dated_on", "payment_date"]).map(normalize_date_like);
+    Some(PaymentCandidate {
+        amount: amount.as_deref().and_then(pence),
+        dated_on: dated_on.as_deref().and_then(parse_date_like),
+        normalized_text,
+        evidence: DocumentaryEvidence {
+            source: "bank-transaction".to_string(),
+            url: infer_item_identifier(value).filter(|id| !id.trim().is_empty()),
+            dated_on,
+            amount,
+            description: Some(description),
+        },
+    })
 }
 
 fn payment_description(value: &Value) -> String {
@@ -683,7 +692,7 @@ fn classify_event(
     )
     .to_ascii_lowercase();
 
-    let has_amount = amount.and_then(parse_amount_like).is_some();
+    let has_amount = amount.and_then(pence).is_some();
     let payroll_period_record =
         raw.get("frequency").is_some() && raw.get("period").is_some() && !has_amount;
     let refund_event =
@@ -957,9 +966,34 @@ fn infer_item_identifier(value: &Value) -> Option<String> {
         .map(|id| id.to_string())
 }
 
-fn parse_amount_like(value: &str) -> Option<f64> {
-    let cleaned = value.trim().replace([',', '£', '$'], "");
-    cleaned.parse::<f64>().ok().map(f64::abs)
+/// Signed exact pence for bank matching. Never round sub-penny amounts.
+fn pence(value: &str) -> Option<i64> {
+    let raw = value.trim().strip_prefix('£').unwrap_or(value.trim());
+    let (sign, raw) = raw.strip_prefix('-').map_or((1, raw), |n| (-1, n));
+    let raw = raw.strip_prefix('£').unwrap_or(raw);
+    let (units, decimals) = raw.split_once('.').unwrap_or((raw, ""));
+    let mut groups = units.split(',');
+    let major = groups.next()?;
+    if major.is_empty()
+        || (units.contains(',') && major.len() > 3)
+        || !major.bytes().all(|b| b.is_ascii_digit())
+        || groups.any(|group| group.len() != 3 || !group.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let minor = match decimals.as_bytes() {
+        [] => 0,
+        [a] if a.is_ascii_digit() => (a - b'0') * 10,
+        [a, b] if a.is_ascii_digit() && b.is_ascii_digit() => (a - b'0') * 10 + (b - b'0'),
+        _ => return None,
+    };
+    let total = units
+        .replace(',', "")
+        .parse::<i64>()
+        .ok()?
+        .checked_mul(100)?
+        .checked_add(i64::from(minor))?;
+    Some(total * sign)
 }
 
 fn parse_date_like(value: &str) -> Option<NaiveDate> {
@@ -987,4 +1021,84 @@ fn user_id_segment(user: &str) -> String {
     }
 
     url::form_urlencoded::byte_serialize(trimmed.as_bytes()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn due() -> TaxCalendarEntry {
+        build_calendar_entry(
+            json!({"description":"Corporation Tax due","due_on":"2026-01-31","amount_due":"100.00","status":"unpaid"}),
+            infer_tax_kind,
+            "company-tax",
+            "Tax",
+            "company.tax-timeline",
+            true,
+        )
+    }
+
+    fn transfer(id: &str, description: &str, amount: &str, date: &str) -> PaymentCandidate {
+        payment_candidate_from_value(
+            &json!({"url":id,"description":description,"amount":amount,"dated_on":date}),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn bank_matches_require_an_exact_debit_in_window_and_no_tax_conflict() {
+        for payment in [
+            transfer("a", "HMRC Self Assessment", "-100.00", "2026-01-30"),
+            transfer("b", "HMRC VAT", "-100.00", "2026-01-30"),
+            transfer("c", "HMRC Corporation Tax", "-100.01", "2026-01-30"),
+            transfer("d", "HMRC", "100.00", "2026-01-30"),
+            transfer("e", "HMRC", "-100.00", "2025-01-30"),
+            transfer("f", "HMRC", "-100.00", ""),
+            transfer("g", "HMRC", "", "2026-01-30"),
+        ] {
+            let report = reconcile_calendar(TaxCalendar { items: vec![due()] }, &[payment], 45);
+            assert_eq!(report.summary.unmatched, 1);
+            assert!(!report.items[0].obligation.status_trust.bank_reconciled);
+        }
+        assert!(
+            payment_candidate_from_value(&json!({"description":"Private coffee VAT"})).is_none()
+        );
+    }
+
+    #[test]
+    fn ambiguous_debits_are_visible_and_cannot_clear_multiple_obligations() {
+        let payment = transfer("a", "HMRC", "-100.00", "2026-01-30");
+        let report = reconcile_calendar(
+            TaxCalendar {
+                items: vec![due(), due()],
+            },
+            std::slice::from_ref(&payment),
+            45,
+        );
+        assert_eq!(report.summary.ambiguous, 2);
+        assert!(
+            report
+                .items
+                .iter()
+                .all(|item| !item.obligation.status_trust.bank_reconciled
+                    && item.related_candidates.len() == 1)
+        );
+        let report = reconcile_calendar(
+            TaxCalendar { items: vec![due()] },
+            &[payment, transfer("b", "HMRC", "-100.00", "2026-01-30")],
+            45,
+        );
+        assert_eq!(report.summary.ambiguous, 1);
+        assert_eq!(report.items[0].related_candidates.len(), 2);
+    }
+
+    #[test]
+    fn precise_pence_rejects_malformed_subpenny_or_overflow_amounts() {
+        assert_eq!(pence("-£10,015.69"), Some(-1_001_569));
+        assert_eq!(pence("10.2"), Some(1020));
+        for invalid in ["10,01.55", "1.001", "nan", "-999999999999999999999", "$300"] {
+            assert_eq!(pence(invalid), None);
+        }
+    }
 }

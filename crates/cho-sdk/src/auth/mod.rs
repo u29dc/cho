@@ -51,6 +51,7 @@ impl AuthManager {
         }
 
         let http_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(config.timeout)
             .build()
             .map_err(ChoSdkError::Network)?;
@@ -213,8 +214,26 @@ impl AuthManager {
     /// Refreshes tokens using current refresh token.
     pub async fn refresh(&self) -> Result<()> {
         let _guard = self.refresh_lock.lock().await;
+        self.refresh_locked().await
+    }
 
-        let refresh_token = {
+    /// Coalesce concurrent 401 responses from requests sharing one old token.
+    pub(crate) async fn refresh_if_current(&self, rejected: &str) -> Result<()> {
+        let _guard = self.refresh_lock.lock().await;
+        if self
+            .token
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|pair| pair.access_token() != rejected && !pair.needs_refresh())
+        {
+            return Ok(());
+        }
+        self.refresh_locked().await
+    }
+
+    async fn refresh_locked(&self) -> Result<()> {
+        let previous = {
             let guard = self.token.read().await;
             let pair = guard.as_ref().ok_or_else(|| ChoSdkError::AuthRequired {
                 message: "No token available, run 'cho auth login'".to_string(),
@@ -225,7 +244,7 @@ impl AuthManager {
                         .to_string(),
                 });
             }
-            pair.refresh_token().unwrap_or_default().to_string()
+            pair.clone()
         };
 
         let response = self
@@ -234,15 +253,17 @@ impl AuthManager {
             .basic_auth(&self.client_id, Some(self.client_secret.expose_secret()))
             .form(&[
                 ("grant_type", "refresh_token"),
-                ("refresh_token", refresh_token.as_str()),
+                (
+                    "refresh_token",
+                    previous.refresh_token().unwrap_or_default(),
+                ),
             ])
             .send()
             .await
             .map_err(ChoSdkError::Network)?;
 
         let token_response = parse_token_response(response).await?;
-        let pair = TokenPair::from_response(&token_response);
-        self.store_pair(pair).await
+        self.store_pair(previous.refreshed(&token_response)).await
     }
 
     /// Returns a valid access token, refreshing when required.
@@ -256,7 +277,14 @@ impl AuthManager {
             }
         }
 
-        self.refresh().await?;
+        let _guard = self.refresh_lock.lock().await;
+        // A sibling request may already have rotated the token while we waited.
+        if let Some(pair) = self.token.read().await.as_ref()
+            && !pair.needs_refresh()
+        {
+            return Ok(pair.access_token().to_string());
+        }
+        self.refresh_locked().await?;
 
         let guard = self.token.read().await;
         let pair = guard.as_ref().ok_or_else(|| ChoSdkError::AuthRequired {

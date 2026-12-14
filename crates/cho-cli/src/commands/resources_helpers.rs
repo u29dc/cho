@@ -1,6 +1,6 @@
 //! Shared helper utilities for resource command handlers.
 
-use std::cmp::Ordering;
+use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -141,7 +141,7 @@ pub(super) async fn fetch_pdf_resource(
 ) -> Result<()> {
     let path = format!("{}/{}/pdf", api_path, encode_path_segment(id));
     let value = ctx.client().get_json(&path, &[]).await?;
-    let pdf = value.get("pdf").cloned().unwrap_or(value);
+    let pdf = value.get("pdf").unwrap_or(&value);
     let encoded = pdf
         .get("content")
         .and_then(Value::as_str)
@@ -266,12 +266,8 @@ pub(super) fn sort_items_by_latest_date(items: &mut [Value]) {
         return;
     };
 
-    items.sort_by(|left, right| {
-        compare_date_values(
-            left.get(date_key).and_then(parse_date_value),
-            right.get(date_key).and_then(parse_date_value),
-        )
-    });
+    // Parse each timestamp once. Stable ordering keeps equal dates in API order.
+    items.sort_by_cached_key(|item| Reverse(item.get(date_key).and_then(parse_date_value)));
 }
 
 fn infer_date_key(items: &[Value]) -> Option<&'static str> {
@@ -303,15 +299,6 @@ fn infer_date_key(items: &[Value]) -> Option<&'static str> {
         }
     }
     None
-}
-
-fn compare_date_values(left: Option<i64>, right: Option<i64>) -> Ordering {
-    match (left, right) {
-        (Some(left), Some(right)) => right.cmp(&left),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
-    }
 }
 
 fn parse_date_value(value: &Value) -> Option<i64> {
@@ -508,5 +495,24 @@ mod tests {
         assert_eq!(items[0]["url"], "b");
         assert_eq!(items[1]["url"], "a");
         assert_eq!(items[2]["url"], "c");
+    }
+
+    #[test]
+    fn sorting_preserves_ties_and_places_missing_or_invalid_dates_last() {
+        let mut items = vec![
+            serde_json::json!({"id": 1}),
+            serde_json::json!({"id": 2, "dated_on": "2026-01-01"}),
+            serde_json::json!({"id": 3, "dated_on": "invalid"}),
+            serde_json::json!({"id": 4, "dated_on": "2026-01-01T01:00:00+01:00"}),
+            serde_json::json!({"id": 5, "dated_on": "2026-01-02"}),
+        ];
+        sort_items_by_latest_date(&mut items);
+        assert_eq!(
+            items
+                .iter()
+                .map(|row| row["id"].as_i64().unwrap())
+                .collect::<Vec<_>>(),
+            [5, 2, 4, 1, 3]
+        );
     }
 }

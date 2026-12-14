@@ -614,7 +614,7 @@ async fn taxes_reconcile_surfaces_likely_stale_unpaid_status_with_bank_evidence(
                     "url": "btx-1",
                     "dated_on": "2026-01-30",
                     "amount": "-100.00",
-                    "description": "HMRC Self Assessment"
+                    "description": "HMRC Corporation Tax"
                 }
             ]
         })))
